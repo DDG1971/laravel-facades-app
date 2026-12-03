@@ -105,14 +105,66 @@ class Order extends Model
 
     public function calculateTotal(?string $priceGroup = null): float
     {
-        // 1. Вычисляем рабочую группу (если пришел null, берем из базы)
         $group = $priceGroup ?: ($this->price_group ?: $this->getPriceGroup());
 
-        // 2. ВАЖНО: передаем $group в use и вызываем метод тоже с $group
+        // Принудительно загружаем свежие items из БД перед расчетом
+        $this->loadMissing('items');
+
         return (float) $this->items->sum(function($item) use ($group) {
             return $item->calculatePrice($group);
         });
+    }
+
+    /**
+     * Пересчитывает и сохраняет цены всех позиций, а затем обновляет итоги заказа.
+     * Этот метод является единым источником правды и работает независимо от событий модели.
+     */
+    public function recalculateOrderTotals(): void
+    {
+        $this->load([
+            'customer',
+            'milling',
+            'coatingType',
+            'items.facadeType',
+            'items.thickness',
+            'items.drilling'
+        ]);
+
+        $group = $this->price_group ?: ($this->customer?->price_group ?? 'retail');
+
+        $newTotalPrice = 0.0;
+        $newSquareMeters = 0.0;
+
+        foreach ($this->items as $item) {
+            $calculatedSquare = ($item->height * $item->width / 1_000_000) * $item->quantity;
+            $calculatedPrice = $item->calculatePrice($group);
+            $calculatedUnitPrice = $item->quantity > 0 ? ($calculatedPrice / $item->quantity) : 0;
+
+            if ($item->item_total != $calculatedPrice || $item->unit_price != $calculatedUnitPrice || $item->square_meters != $calculatedSquare) {
+                $item->item_total = $calculatedPrice;
+                $item->unit_price = $calculatedUnitPrice;
+                $item->square_meters = $calculatedSquare;
+                $item->saveQuietly(['item_total', 'unit_price', 'square_meters']);
+            }
+
+            $newTotalPrice += $calculatedPrice;
+            $newSquareMeters += $calculatedSquare;
         }
+
+        $needsUpdate = false;
+        if ($this->total_price != $newTotalPrice) {
+            $this->total_price = $newTotalPrice;
+            $needsUpdate = true;
+        }
+        if ($this->square_meters != $newSquareMeters) {
+            $this->square_meters = $newSquareMeters;
+            $needsUpdate = true;
+        }
+
+        if ($needsUpdate) {
+            $this->saveQuietly(['total_price', 'square_meters']);
+        }
+    }
 
     public function sendEmailVerificationNotification()
     {

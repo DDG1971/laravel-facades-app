@@ -61,24 +61,18 @@ public function milling()
 // расчет квадратуры позиции
     protected static function booted()
     {
-        static::saving(function ($item) {
-            // 1. Считаем квадраты (как и было)
-            if ($item->height && $item->width && $item->quantity) {
-                $item->square_meters = ($item->height * $item->width / 1_000_000) * $item->quantity;
+        // При сохранении (создание или обновление) позиции -> пересчитываем весь заказ
+        static::saved(function ($item) {
+            if ($item->order) {
+                $item->order->recalculateOrderTotals();
             }
+        });
 
-            // 2. ФИКСИРУЕМ ЦЕНУ И ИТОГО
-            // Определяем группу цен клиента (дилер, розница и т.д.)
-            $priceGroup = $item->order->price_group ?? 'retail'; //  $priceGroup = $item->order->customer->price_group ?? 'retail';
-
-            // Вызываем расчет цены с учетом группы
-            $total = $item->calculatePrice($priceGroup);
-
-            // Записываем результаты в базу, чтобы они там "застыли"
-            $item->item_total = $total;
-
-            // Цена за единицу (делим общий итог строки на количество)
-            $item->unit_price = ($item->quantity > 0) ? ($total / $item->quantity) : 0;
+        // При удалении позиции -> пересчитываем весь заказ
+        static::deleted(function ($item) {
+            if ($item->order) {
+                $item->order->recalculateOrderTotals();
+            }
         });
     }
 // Связь со сверлением

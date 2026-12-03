@@ -184,7 +184,7 @@ class OrderController extends Controller
 
     public function store(Request $request)
     {
-        // Валидация
+        // 1. Валидация (ваша оригинальная, она отличная)
         $rules = [
             'client_order_number' => 'nullable|string|max:50',
             'date_received' => 'nullable|date',
@@ -201,8 +201,6 @@ class OrderController extends Controller
             ],
             'coating_type_id' => 'nullable|exists:coating_types,id',
             'milling_id' => 'nullable|exists:millings,id',
-
-            // Позиции
             'items.*.height' => 'nullable|integer|min:1',
             'items.*.width' => 'nullable|integer|min:1',
             'items.*.quantity' => 'nullable|integer|min:1',
@@ -211,26 +209,23 @@ class OrderController extends Controller
             'items.*.facade_type_id' => 'nullable|exists:facade_types,id',
             'items.*.drilling_id' => 'nullable|exists:drillings,id',
             'items.*.notes' => 'nullable|string',
-            'items.*.unit_price' => 'nullable|numeric|min:0',
-            'items.*.total_price' => 'nullable|numeric|min:0',
             'order_attachment' => 'nullable|file|mimes:pdf,jpg,png,doc,docx',
             'items.*.attachment' => 'nullable|file|mimes:pdf,jpg,png,doc,docx',
         ];
 
-        // 🔹 Если админ — добавляем проверку customer_id
         if (auth()->user()->role === 'admin') {
             $rules['customer_id'] = 'required|exists:customers,id';
         }
-        // 🔹 Валидация
+
         $request->validate($rules);
-        // 2. Подготовка данных перед транзакцией
+
+        // 2. Подготовка данных
         $customerId = auth()->user()->role === 'customer' ? auth()->user()->customer_id : $request->input('customer_id');
         $defaultStatusId = optional(Status::firstWhere('name', 'new'))->id ?? Status::min('id');
         $clientOrderNumber = trim($request->input('client_order_number') ?? '');
         $clientOrderNumber = $clientOrderNumber === '' ? null : $clientOrderNumber;
         $today = now()->toDateString();
 
-        // Проверка на дубликат (до транзакции, чтобы не нагружать БД блокировками)
         $duplicateFound = false;
         if ($clientOrderNumber) {
             $duplicateFound = Order::where('customer_id', $customerId)
@@ -242,7 +237,6 @@ class OrderController extends Controller
         // 3. Основная транзакция
         $order = DB::transaction(function () use ($request, $customerId, $defaultStatusId, $clientOrderNumber, $today) {
 
-            // Блокируем только получение последнего номера
             $lastQueue = Order::orderBy('queue_number', 'desc')->lockForUpdate()->value('queue_number') ?? 0;
             $queueNumber = $lastQueue + 1;
 
@@ -259,19 +253,14 @@ class OrderController extends Controller
                 'color_code_id' => $request->input('color_code_id'),
                 'coating_type_id' => $request->input('coating_type_id'),
                 'milling_id' => $request->input('milling_id'),
-
             ]);
 
-
-            // Сохраняем вложение заказа (внутри транзакции)
             if ($request->hasFile('order_attachment')) {
                 $order->update(['attachment_path' => $request->file('order_attachment')->store('orders/attachments', 'public')]);
             }
 
-            $totalSquare = 0;
-            $totalPrice = 0;
-
-            // Создаем позиции заказа (внутри транзакции)
+            // 🚀 МАГИЯ МОДЕЛЕЙ: Создаем позиции.
+            // Событие `saved` в OrderItem САМО посчитает цену/площадь и обновит $order!
             foreach ($request->input('items', []) as $index => $itemData) {
                 if (empty($itemData['height']) && empty($itemData['width']) && empty($itemData['quantity'])) {
                     continue;
@@ -281,70 +270,49 @@ class OrderController extends Controller
                     ? $request->file("items.$index.attachment")->store('order_items/attachments', 'public')
                     : null;
 
-                // Считаем площадь сразу для этой позиции
-                $square = ($itemData['height'] * $itemData['width'] / 1_000_000) * $itemData['quantity'];
-
-                $orderItem = OrderItem::create([
+                OrderItem::create([
                     'order_id' => $order->id,
                     'facade_type_id' => $itemData['facade_type_id'] ?? null,
-                    'thickness_id' => !empty($itemData['thickness_id']) ? $itemData['thickness_id'] : null,
+                    'thickness_id' => $itemData['thickness_id'] ?? null,
                     'height' => $itemData['height'],
                     'width' => $itemData['width'],
-                    'square_meters' => $square,
                     'quantity' => $itemData['quantity'],
                     'coating_mode' => $itemData['coating_mode'] ?? 0,
                     'drilling_id' => $itemData['drilling_id'] ?? null,
                     'notes' => $itemData['notes'] ?? null,
-                    'unit_price' => $itemData['unit_price'] ?? 0,
-                    'total_price' => $itemData['total_price'] ?? 0,
-                    'date_created' => now(),
                     'attachment_path' => $attachmentPath,
                 ]);
-
-                // Перезагружаем $orderItem из БД и подгружаем все нужные связи
-                $orderItem->refresh();
-                $orderItem->load(['order', 'facadeType', 'thickness', 'drilling']);
-
-                // Теперь считаем цену — связи уже подгружены
-                $backendPrice = $orderItem->calculatePrice($order->price_group ?? $order->getPriceGroup());
-
-                // Обновляю запись в базе реальной ценой
-                $orderItem->update([
-                    'total_price' => $backendPrice,
-                    'unit_price' => $orderItem->getRate($order->price_group ?? $order->getPriceGroup())
-                ]);
-
-                $totalSquare += $square;
-                $totalPrice += $backendPrice;
             }
+            // 🛡 ЖЕЛЕЗОБЕТОННАЯ СТРАХОВКА (ДОБАВЛЕНО):
+            // Явно запускаем пересчет. Этот метод сам посчитает цены,
+            // сохранит их в item_total каждой позиции и обновит total_price заказа.
+            $order->recalculateOrderTotals();
 
-            // Финальное обновление сумм заказа
-            $order->update([
-                'square_meters' => $totalSquare,
-                'total_price' => $totalPrice,
-            ]);
-            // ТЕПЕРЬ ОТПРАВЛЯЕМ В ТЕЛЕГРАМ (когда всё посчитано)
+            // 🔄 ОБЯЗАТЕЛЬНО: Обновляем объект $order из БД, чтобы получить свежие суммы,
+            // которые только что посчитали и записали модели.
+            $order->refresh();
+
+            // 4. Отправка в Telegram (используем уже посчитанные данные из $order)
             try {
-                $order->load(['customer', 'user', 'colorCode.colorCatalog', 'coatingType', 'milling']);
+                $order->load(['customer', 'user', 'colorCode.colorCatalog', 'coatingType', 'milling', 'items']);
 
-                // 1. Собираем список получателей (Админ из .env + все Менеджеры с привязанным ТГ)
                 $adminId = config('services.telegram.admin_id');
-                $managerIds = \App\Models\User::where('role', 'manager') // убедись, что роль называется 'manager'
-                ->whereNotNull('telegram_chat_id')
+                $managerIds = \App\Models\User::where('role', 'manager')
+                    ->whereNotNull('telegram_chat_id')
                     ->pluck('telegram_chat_id')
                     ->toArray();
 
-                // Объединяем и убираем дубликаты
                 $allRecipients = array_unique(array_filter(array_merge([$adminId], $managerIds)));
 
-                // Подготовка данных сообщения (один раз)
                 $companyName = $order->customer->company_name ?? 'Частное лицо';
                 $managerPhone = $order->user->phone ?? 'нет тел.';
-                $catalogName = $order->colorCode->colorCatalog->name ?? 'Цвет';
-                $colorVal = $order->colorCode->code ?? '???';
-                $coating = $order->coatingType->name ?? '';
+                $catalogName = $order->colorCode?->colorCatalog?->name ?? 'Цвет';
+                $colorVal = $order->colorCode?->code ?? '???';
+                $coating = $order->coatingType?->name ?? '';
                 $colorFull = "{$catalogName} {$colorVal} {$coating}";
-                $totalQty = collect($request->input('items', []))->sum('quantity');
+
+                // Берем сумму напрямую из обновленной модели!
+                $totalQty = $order->items->sum('quantity');
 
                 $messageText = "🚀 **Новый заказ #{$order->queue_number}**\n" .
                     "🏢 **Компания:** {$companyName}\n" .
@@ -353,12 +321,12 @@ class OrderController extends Controller
                     "🎨 **Спецификация:**\n" .
                     "📦 **Материал:** {$order->material}\n" .
                     "🌈 **Цвет:** `{$colorFull}`\n" .
-                    "🪵 **Фрезеровка:**\n" . ($order->milling->name ?? 'Не указана') . "\n\n" .
+                    "🪵 **Фрезеровка:** " . ($order->milling?->name ?? 'Не указана') . "\n\n" .
                     "📊 **Итого:**\n" .
                     "🔢 **Кол-во:** {$totalQty} шт.\n" .
-                    "📐 **Площадь:** " . number_format($totalSquare, 2) . " м²";
+                    "📐 **Площадь:** " . number_format($order->square_meters, 2) . " м²\n" . // <-- ИЗ МОДЕЛИ
+                    "💰 **Сумма:** $" . number_format($order->total_price, 2); // <-- ИЗ МОДЕЛИ
 
-                // 2. РАССЫЛКА ВСЕМ ПОЛУЧАТЕЛЯМ
                 foreach ($allRecipients as $chatId) {
                     \Telegram\Bot\Laravel\Facades\Telegram::sendMessage([
                         'chat_id' => $chatId,
@@ -366,7 +334,6 @@ class OrderController extends Controller
                         'parse_mode' => 'Markdown'
                     ]);
 
-                    // Отправляем файл чертежа, если он есть
                     if ($order->attachment_path) {
                         \Telegram\Bot\Laravel\Facades\Telegram::sendDocument([
                             'chat_id' => $chatId,
@@ -378,23 +345,19 @@ class OrderController extends Controller
                         ]);
                     }
                 }
-
             } catch (\Exception $e) {
                 \Log::error("Ошибка телеграма: " . $e->getMessage());
             }
 
             return $order;
-        }); // Конец транзакции DB::transaction
+        }); // Конец транзакции
 
-        // 4. Отправка уведомления (через ОЧЕРЕДЬ!)
-        // Воркер подхватит это сразу после того, как БД сохранит транзакцию
+        // 5. Отправка уведомления через очередь
         Mail::to($order->user->email)->queue(new OrderReceivedMail($order));
 
         return redirect()->route('orders.show', $order->id)
             ->with('duplicate', $duplicateFound)
-            ->with('success', 'Заказ №' . $order->queue_number . ' успешно создан! Отправлено подтверждение. Проверьте чертежи перед отправкой расчета.');
-
-
+            ->with('success', 'Заказ №' . $order->queue_number . ' успешно создан!');
     }
 
 
@@ -503,7 +466,7 @@ class OrderController extends Controller
      */
     public function update(Request $request, Order $order)
     {
-        // Валидация
+        // 1. Валидация (оставляем как есть)
         $validated = $request->validate([
             'customer_id' => 'required|exists:customers,id',
             'client_order_number' => 'nullable|string|max:50',
@@ -521,8 +484,6 @@ class OrderController extends Controller
             ],
             'coating_type_id' => 'nullable|exists:coating_types,id',
             'milling_id' => 'nullable|exists:millings,id',
-
-            // Позиции
             'items.*.height' => 'required|integer|min:1',
             'items.*.width' => 'required|integer|min:1',
             'items.*.quantity' => 'required|integer|min:1',
@@ -531,13 +492,12 @@ class OrderController extends Controller
             'items.*.facade_type_id' => 'nullable|exists:facade_types,id',
             'items.*.drilling_id' => 'nullable|exists:drillings,id',
             'items.*.notes' => 'nullable|string',
-            'items.*.unit_price' => 'nullable|numeric|min:0',
-            'items.*.total_price' => 'nullable|numeric|min:0',
+            // УДАЛИТЕ ОТСЮДА total_price и unit_price, чтобы форма не могла их испортить
             'order_attachment' => 'nullable|file|mimes:pdf,jpg,png,doc,docx',
             'items.*.attachment' => 'nullable|file|mimes:pdf,jpg,png,doc,docx',
         ]);
 
-        // Данные «шапки» заказа
+        // 2. Данные «шапки» заказа
         $orderData = [
             'customer_id' => $validated['customer_id'],
             'status_id' => $order->status_id,
@@ -556,7 +516,7 @@ class OrderController extends Controller
 
         $order->update($orderData);
 
-        // Позиции
+        // 3. Обновление или создание позиций
         $items = $request->input('items', []);
         unset($items['__INDEX__']);
 
@@ -571,53 +531,46 @@ class OrderController extends Controller
             }
 
             if (!empty($itemData['id'])) {
-                // обновление существующей позиции
+                // Обновление существующей позиции
                 $item = OrderItem::find($itemData['id']);
                 if ($item) {
                     $item->update([
                         'facade_type_id' => $itemData['facade_type_id'] ?? null,
-                        'thickness_id' => !empty($itemData['thickness_id']) ? $itemData['thickness_id'] : null, // Защита от пустой строки
+                        'thickness_id' => !empty($itemData['thickness_id']) ? $itemData['thickness_id'] : null,
                         'height' => $itemData['height'],
                         'width' => $itemData['width'],
-                        'square_meters' => $itemData['square_meters'] ?? null,
                         'quantity' => $itemData['quantity'],
                         'coating_mode' => $itemData['coating_mode'] ?? 0,
                         'drilling_id' => $itemData['drilling_id'] ?? null,
                         'notes' => $itemData['notes'] ?? null,
-                        'unit_price' => $itemData['unit_price'] ?? 0,
-                        'total_price' => $itemData['total_price'] ?? 0,
                         'attachment_path' => $attachmentPath ?? $item->attachment_path,
+                        // ❗ МЫ УБРАЛИ total_price и unit_price отсюда!
+                        // Пусть их считает наша модель на основе новых height/width/quantity.
                     ]);
                 }
             } else {
-                // создание новой позиции
+                // Создание новой позиции
                 $order->items()->create([
                     'facade_type_id' => $itemData['facade_type_id'] ?? null,
-                    'thickness_id' => $itemData['thickness_id'],
+                    'thickness_id' => $itemData['thickness_id'] ?? null,
                     'height' => $itemData['height'],
                     'width' => $itemData['width'],
-                    'square_meters' => $itemData['square_meters'] ?? null,
                     'quantity' => $itemData['quantity'],
                     'coating_mode' => $itemData['coating_mode'] ?? 0,
                     'drilling_id' => $itemData['drilling_id'] ?? null,
                     'notes' => $itemData['notes'] ?? null,
-                    'unit_price' => $itemData['unit_price'] ?? 0,
-                    'total_price' => $itemData['total_price'] ?? 0,
                     'attachment_path' => $attachmentPath,
+                    // ❗ total_price и unit_price также убраны. Модель посчитает их сама.
                 ]);
             }
         }
 
-        // Пересчёт итогов
-        $order->load('items');
-        $totalSquare = $order->items->sum(fn($item) => $item->square_meters ?? (($item->height * $item->width / 1_000_000) * $item->quantity)
-        );
-        $totalPrice = $order->items->sum('total_price');
+        // 4. 🛡 ЖЕЛЕЗОБЕТОННЫЙ ПЕРЕСЧЕТ (Вместо ручного sum)
+        // Этот метод сам загрузит все связи, пересчитает цены позиций и обновит заказ
+        $order->recalculateOrderTotals();
 
-        $order->update([
-            'square_meters' => $totalSquare,
-            'total_price' => $totalPrice,
-        ]);
+        // Обновляем объект для корректного редиректа и отображения
+        $order->refresh();
 
         return redirect()->route('orders.show', $order->id)
             ->with('success', 'Заказ успешно обновлён');
