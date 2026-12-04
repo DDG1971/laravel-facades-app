@@ -85,6 +85,16 @@
                         <canvas id="dailyChart"></canvas>
                     </div>
                 </div>
+            </div>  <!-- <-- ЗАКРЫВАЕМ ГРИД ЗДЕСЬ -->
+
+            <!-- 3.5. ГОДОВОЙ ГРАФИК (на всю ширину) -->
+            <div class="bg-white p-6 rounded-xl shadow-lg border border-gray-100 mb-8">
+                <h3 class="text-gray-500 font-bold mb-4 uppercase text-xs tracking-wider text-left">
+                    Годовая динамика {{ $year }} (м² + сумма заказов)
+                </h3>
+                <div style="height: 300px;">
+                    <canvas id="yearlyChart"></canvas>
+                </div>
             </div>
 
             <!-- 4. ТАБЛИЦЫ ЦЕХОВ (2 колонки) -->
@@ -137,7 +147,6 @@
             </div>
         </div>
     </div>
-
     <!-- ИНИЦИАЛИЗАЦИЯ СКРИПТОВ -->
     <script>
         document.addEventListener('DOMContentLoaded', function () {
@@ -160,7 +169,7 @@
                 }
             });
 
-            // 2. Линейный график
+            // 2. Линейный график (дневной)
             const ctxD = document.getElementById('dailyChart').getContext('2d');
             new Chart(ctxD, {
                 type: 'line',
@@ -185,6 +194,64 @@
                         x: {grid: {display: false}}
                     },
                     plugins: {legend: {display: false}}
+                }
+            });  // <-- ВОТ ЭТОЙ СТРОКИ НЕ ХВАТАЛО!
+
+            // 3. Годовой график
+            const ctxY = document.getElementById('yearlyChart').getContext('2d');
+            new Chart(ctxY, {
+                type: 'line',
+                data: {
+                    labels: {!! json_encode($yearlyLabels) !!},
+                    datasets: [{
+                        label: 'м²',
+                        data: {!! json_encode($yearlyM2) !!},
+                        borderColor: '#3B82F6',
+                        backgroundColor: 'rgba(59, 130, 246, 0.1)',
+                        fill: true,
+                        tension: 0.4,
+                        pointRadius: 5,
+                        pointBackgroundColor: '#3B82F6',
+                        pointHoverRadius: 7,
+                        yAxisID: 'y'
+                    }]
+                },
+                options: {
+                    responsive: true,
+                    maintainAspectRatio: false,
+                    interaction: {
+                        mode: 'index',
+                        intersect: false,
+                    },
+                    scales: {
+                        y: {
+                            beginAtZero: false,
+                            suggestedMin: 300,    // <-- ИЗМЕНИЛ на suggestedMin
+                            suggestedMax: 700,
+                            title: { display: true, text: 'м²', font: { size: 12 } },
+                            grid: { borderDash: [5, 5], color: '#f3f4f6' }
+                        },
+                        x: { grid: { display: false } }
+                    },
+                    plugins: {
+                        legend: { display: false },
+                        tooltip: {
+                            backgroundColor: 'rgba(0, 0, 0, 0.8)',
+                            titleFont: { size: 14 },
+                            bodyFont: { size: 13 },
+                            padding: 12,
+                            callbacks: {
+                                label: function(context) {
+                                    const monthIndex = context.dataIndex;
+                                    const money = {!! json_encode($yearlyMoney) !!}[monthIndex];
+                                    return [
+                                        '📐 ' + context.parsed.y.toFixed(2) + ' м²',
+                                        '💰 $' + money.toLocaleString('ru-RU')
+                                    ];
+                                }
+                            }
+                        }
+                    }
                 }
             });
         });

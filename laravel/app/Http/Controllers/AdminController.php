@@ -144,11 +144,27 @@ class AdminController extends Controller
 
             $dailyData[] = $dayM2;
         }
+        // 7. Данные для годового графика (помесячная динамика)
+        $yearlyLabels = [];
+        $yearlyM2 = [];
+        $yearlyMoney = [];
+
+        for ($m = 1; $m <= 12; $m++) {
+            $monthStart = \Carbon\Carbon::createFromDate($year, $m, 1)->startOfMonth();
+            $monthEnd = $monthStart->copy()->endOfMonth()->endOfDay();
+
+            $monthOrders = Order::whereBetween('created_at', [$monthStart, $monthEnd])->get();
+
+            $yearlyLabels[] = $monthStart->translatedFormat('M');
+            $yearlyM2[] = round($monthOrders->sum('square_meters'), 2);
+            $yearlyMoney[] = round($monthOrders->sum('total_price'), 0);
+        }
 
         return view('admin.statistics', compact(
             'totalM2', 'totalMoney', 'actuallyPaid', 'debt',
             'statsByWorkshop', 'startOfMonth', 'month', 'year',
-            'chartLabels', 'chartData', 'dailyLabels', 'dailyData'
+            'chartLabels', 'chartData', 'dailyLabels', 'dailyData',
+            'yearlyLabels', 'yearlyM2', 'yearlyMoney'  // <-- ДОБАВЛЕНО
         ));
     }
 
